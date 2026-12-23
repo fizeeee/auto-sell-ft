@@ -15,6 +15,7 @@ import net.minecraft.util.Identifier;
 
 import java.awt.*;
 import java.awt.image.BufferedImage;
+import java.util.Locale;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -35,6 +36,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class SellHelperLogic {
 
+    /** Точный текст, который присылает сервер, когда игрок в AFK-режиме. */
+    private static final String AFK_MESSAGE = "данная команда недоступна в режиме afk";
+
     // ------------------------------------------------------------------ state
 
     private final AtomicBoolean active       = new AtomicBoolean(false);
@@ -44,6 +48,9 @@ public class SellHelperLogic {
     private volatile boolean inFailback = false;
 
     private volatile ScheduledFuture<?> resellTimer = null;
+
+    /** Защита от повторного запуска анти-АФК, пока идёт движение. */
+    private final AtomicBoolean antiAfkRunning = new AtomicBoolean(false);
 
     private final ScheduledExecutorService scheduler =
             Executors.newSingleThreadScheduledExecutor(r -> {
@@ -65,6 +72,14 @@ public class SellHelperLogic {
 
     /** Called by ClientReceiveMessageEvents when a chat line arrives. */
     public void onChatMessage(String message) {
+        // Сервер сообщает, что мы в AFK → отходим вперёд на 2 блока и возвращаемся
+        if (message.toLowerCase(Locale.ROOT).contains(AFK_MESSAGE)) {
+            if (active.get() && antiAfkRunning.compareAndSet(false, true)) {
+                startAntiAfk();
+            }
+            return;
+        }
+
         // Server AH-full response → enter failback, start resell timer
         if (message.contains("oсвободите хранилище") || message.contains("арендуйте больше слотов на /ah rent!")) {
             if (active.get() && !inFailback) {
@@ -249,10 +264,11 @@ public class SellHelperLogic {
             if (client.player == null) return;
             client.player.networkHandler.sendChatCommand("ah sell " + cfg.price);
         });
-        // After the sell delay: if the server hasn't flagged AH-full, immediately sell the next item
+        // After the sell delay: if the server hasn't flagged AH-full AND
+        // anti-AFK isn't currently running → immediately sell the next item
         scheduleAfter(() -> {
             cycleRunning.set(false);
-            if (active.get() && !inFailback) {
+            if (active.get() && !inFailback && !antiAfkRunning.get()) {
                 startCycle();
             }
         }, rnd(800, 1200));
@@ -317,8 +333,6 @@ public class SellHelperLogic {
 
     // --------------------------------------------------- failback
 
-    // --------------------------------------------------- failback
-
     private void doFailback(SellHelperConfig cfg) {
         // Physical hotbar-full fallback (no free slot to move items into).
         // Behaves the same as AH-full: stop selling, start resell timer.
@@ -329,7 +343,7 @@ public class SellHelperLogic {
         }
     }
 
-    /** Sends /ah resell immediately and then every 35 s. */
+    /** Sends /ah resell immediately and then every 63 s. */
     private void startFailbackTimer() {
         stopReselTimer();
         doResell();
@@ -339,7 +353,7 @@ public class SellHelperLogic {
     /**
      * Resell action — two modes controlled by {@code SellHelperConfig.ahResell}:
      *   1 = send {@code /ah resell} directly (default)
-     *   0 = open {@code /ah} GUI → click slot 47 → wait → click slot 53 → close
+     *   0 = open {@code /ah} GUI → click slot 46 → wait → click slot 52 → close
      *
      * Mode 0 uses waitForScreenThenClick() to retry every 200ms until the
      * server-side GUI is actually open, avoiding silent misses due to latency.
@@ -363,9 +377,9 @@ public class SellHelperLogic {
                     client.player.networkHandler.sendChatCommand("ah");
                 }
             });
-            // Step 2: wait for GUI to open, then click slot 47
+            // Step 2: wait for GUI to open, then click slot 46
             waitForScreenThenClick(46, 10, () ->
-                // Step 3: wait for next screen (resell confirm), then click slot 53
+                // Step 3: wait for next screen (resell confirm), then click slot 52
                 waitForScreenThenClick(52, 10, () ->
                     // Step 4: close
                     scheduleAfter(() -> closeInventory(() -> {}), rnd(200, 400))
@@ -385,7 +399,7 @@ public class SellHelperLogic {
             boolean[] clicked = {false};
             client.execute(() -> {
                 if (client.currentScreen instanceof HandledScreen<?> screen) {
-                    net.minecraft.screen.ScreenHandler handler = screen.getScreenHandler();
+                    ScreenHandler handler = screen.getScreenHandler();
                     if (handler.slots.size() > slot) {
                         client.interactionManager.clickSlot(
                                 handler.syncId, slot, 0, SlotActionType.PICKUP, client.player);
@@ -425,6 +439,112 @@ public class SellHelperLogic {
             Thread.sleep(8_000);
             tray.remove(icon);
         } catch (Exception ignored) {
+        }
+    }
+
+    // --------------------------------------------------- anti-AFK
+
+    /**
+     * Анти-АФК: запоминает стартовую позицию, зажимает "вперёд",
+     * ждёт смещения ~2 блока, затем зажимает "назад" и ждёт возврата.
+     * Выполняется в отдельном потоке, чтобы не блокировать планировщик.
+     *
+     * После завершения (в finally) клавиши гарантированно отпускаются,
+     * флаг antiAfkRunning сбрасывается, и цикл продаж возобновляется.
+     */
+    private void startAntiAfk() {
+        new Thread(() -> {
+            MinecraftClient client = MinecraftClient.getInstance();
+            try {
+                double[] startPos = new double[2];
+                AtomicBoolean started = new AtomicBoolean(false);
+
+                // 1. Запоминаем старт и зажимаем "вперёд"
+                CountDownLatch latch = new CountDownLatch(1);
+                client.execute(() -> {
+                    if (client.player != null) {
+                        startPos[0] = client.player.getX();
+                        startPos[1] = client.player.getZ();
+                        client.options.forwardKey.setPressed(true);
+                        started.set(true);
+                    }
+                    latch.countDown();
+                });
+                latch.await(1, TimeUnit.SECONDS);
+
+                // Если игрок так и не появился — выходим, finally отпустит клавиши
+                if (!started.get()) return;
+
+                // 2. Ждём смещения ~2 блока вперёд (или таймаут 2 с)
+                waitForDistance(client, startPos, 2.0, true, 2000);
+
+                // 3. Отпускаем "вперёд", зажимаем "назад"
+                CountDownLatch releaseForward = new CountDownLatch(1);
+                client.execute(() -> {
+                    client.options.forwardKey.setPressed(false);
+                    client.options.backKey.setPressed(true);
+                    releaseForward.countDown();
+                });
+                releaseForward.await(1, TimeUnit.SECONDS);
+
+                // 4. Ждём возврата к старту (или таймаут 2 с)
+                waitForDistance(client, startPos, 0.3, false, 2000);
+
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                // Отпускаем все клавиши
+                CountDownLatch latch = new CountDownLatch(1);
+                client.execute(() -> {
+                    client.options.forwardKey.setPressed(false);
+                    client.options.backKey.setPressed(false);
+                    latch.countDown();
+                });
+                try {
+                    latch.await(1, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+
+                // Сбрасываем флаг анти-АФК
+                antiAfkRunning.set(false);
+
+                // Возобновляем цикл продаж, если мод всё ещё активен и не в failback.
+                // Это гарантирует, что после анти-АФК продажи продолжатся, даже если
+                // doSell-callback был пропущен из-за флага antiAfkRunning.
+                if (active.get() && !inFailback) {
+                    scheduleAfter(this::startCycle, rnd(200, 400));
+                }
+            }
+        }, "SellHelper-AntiAFK").start();
+    }
+
+    /**
+     * Полинг позиции игрока раз в 50 мс, пока не достигнем target
+     * (atLeast=true → расстояние >= target, atLeast=false → <= target)
+     * или не истечёт timeoutMs.
+     */
+    private void waitForDistance(MinecraftClient client, double[] startPos,
+                                 double target, boolean atLeast, long timeoutMs)
+            throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+            double[] dist = {-1};
+            CountDownLatch latch = new CountDownLatch(1);
+            client.execute(() -> {
+                if (client.player != null) {
+                    double dx = client.player.getX() - startPos[0];
+                    double dz = client.player.getZ() - startPos[1];
+                    dist[0] = Math.sqrt(dx * dx + dz * dz);
+                }
+                latch.countDown();
+            });
+            latch.await(500, TimeUnit.MILLISECONDS);
+
+            if (dist[0] < 0) continue; // не удалось прочитать позицию — пробуем ещё раз
+            boolean reached = atLeast ? (dist[0] >= target) : (dist[0] <= target);
+            if (reached) return;
         }
     }
 
