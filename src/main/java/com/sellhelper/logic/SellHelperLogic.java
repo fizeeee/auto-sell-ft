@@ -21,36 +21,51 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Core automation logic for SellHelper.
- *
- * All Minecraft API calls are dispatched to the main thread via client.execute().
- * Delays between actions are scheduled on a dedicated single-threaded executor
- * using ThreadLocalRandom values to mimic human timing.
- *
- * Slot index mapping inside PlayerScreenHandler (InventoryScreen):
- *   0        = crafting result
- *   1–4      = crafting grid
- *   5–8      = armour
- *   9–35     = main inventory rows
- *   36–44    = hotbar (PlayerInventory.main[0–8])
- *   45       = off-hand
  */
 public class SellHelperLogic {
 
-    /** Точный текст, который присылает сервер, когда игрок в AFK-режиме. */
+    // ------------------------------------------------------------------ messages
+    // Все сравнения идут через toLowerCase(Locale.ROOT).
+    // Строки ниже должны быть в НИЖНЕМ регистре и с КИРИЛЛИЧЕСКИМИ буквами.
+
+    /** Сервер пишет это, когда игрок в AFK-режиме. */
     private static final String AFK_MESSAGE = "данная команда недоступна в режиме afk";
+
+    /** Сервер пишет это, когда хранилище AH переполнено. */
+    private static final String AH_FULL_1 = "освободите хранилище";
+    private static final String AH_FULL_2 = "арендуйте больше слотов";
+
+    /** Сообщение о покупке лота. */
+    private static final String PURCHASE_1 = "у вас купили";
+    private static final String PURCHASE_2 = "на /ah";
+
+    // ------------------------------------------------------------------ GUI slots (mode 0)
+    // Если на вашем сервере /ah GUI устроен иначе, поменяйте эти два числа.
+
+    /** Слот «перевыставить» в /ah GUI. */
+    private static final int RESELL_GUI_SLOT_1 = 46;
+
+    /** Слот подтверждения во втором окне. */
+    private static final int RESELL_GUI_SLOT_2 = 52;
 
     // ------------------------------------------------------------------ state
 
     private final AtomicBoolean active       = new AtomicBoolean(false);
     private final AtomicBoolean cycleRunning = new AtomicBoolean(false);
 
-    /** True while we're waiting for a purchase after AH slots are full. */
     private volatile boolean inFailback = false;
 
     private volatile ScheduledFuture<?> resellTimer = null;
+    private volatile ScheduledFuture<?> sellCooldownTimer = null;
 
     /** Защита от повторного запуска анти-АФК, пока идёт движение. */
     private final AtomicBoolean antiAfkRunning = new AtomicBoolean(false);
+
+    /** Действие, которое нужно повторить после сброса AFK. */
+    private volatile Runnable pendingAfkAction = null;
+
+    /** Поток анти-АФК, чтобы можно было прервать его при выключении мода. */
+    private volatile Thread antiAfkThread = null;
 
     private final ScheduledExecutorService scheduler =
             Executors.newSingleThreadScheduledExecutor(r -> {
@@ -59,7 +74,7 @@ public class SellHelperLogic {
                 return t;
             });
 
-    // ----------------------------------------------------------- public API
+    // ------------------------------------------------------------------ public API
 
     public void toggle() {
         if (active.get()) deactivate();
@@ -70,38 +85,48 @@ public class SellHelperLogic {
         return active.get();
     }
 
-    /** Called by ClientReceiveMessageEvents when a chat line arrives. */
     public void onChatMessage(String message) {
-        // Сервер сообщает, что мы в AFK → отходим вперёд на 2 блока и возвращаемся
-        if (message.toLowerCase(Locale.ROOT).contains(AFK_MESSAGE)) {
+        if (message == null) return;
+        String lower = message.toLowerCase(Locale.ROOT);
+
+        // AFK → идём вперёд 2 блока, назад 2 блока, повторяем прерванное действие
+        if (lower.contains(AFK_MESSAGE)) {
             if (active.get() && antiAfkRunning.compareAndSet(false, true)) {
+                cancelSellCooldown();
+                cycleRunning.set(false);
                 startAntiAfk();
             }
             return;
         }
 
-        // Server AH-full response → enter failback, start resell timer
-        if (message.contains("oсвободите хранилище") || message.contains("арендуйте больше слотов на /ah rent!")) {
+        // AH full → уходим в failback
+        if (lower.contains(AH_FULL_1) || lower.contains(AH_FULL_2)) {
             if (active.get() && !inFailback) {
+                cancelSellCooldown();
+                pendingAfkAction = null;
+                cycleRunning.set(false);
                 inFailback = true;
-                // cycleRunning will be cleared by the post-sell callback; start timer now
                 startFailbackTimer();
             }
             return;
         }
 
-        // Successful purchase → exit failback, resume selling
-        if (message.contains("У Вас купили") && message.contains("на /ah")) {
+        // Покупка лота → выходим из failback, возобновляем продажу
+        if (lower.contains(PURCHASE_1) && lower.contains(PURCHASE_2)) {
+            boolean wasInFailback = inFailback;
             stopReselTimer();
             inFailback = false;
+            pendingAfkAction = null;
+            if (wasInFailback) {
+                closeAnyScreen();
+            }
             if (active.get()) {
-                // startCycle() is a no-op if cycle is already running
                 scheduleAfter(this::startCycle, rnd(300, 600));
             }
         }
     }
 
-    // --------------------------------------------------------- activation
+    // ------------------------------------------------------------------ activation
 
     private void activate() {
         if (active.compareAndSet(false, true)) {
@@ -113,55 +138,69 @@ public class SellHelperLogic {
         active.set(false);
         cycleRunning.set(false);
         inFailback = false;
+        pendingAfkAction = null;
+        antiAfkRunning.set(false);
+
+        cancelSellCooldown();
         stopReselTimer();
+
+        Thread t = antiAfkThread;
+        if (t != null) {
+            t.interrupt();
+        }
+
+        runOnMain(() -> {
+            MinecraftClient client = MinecraftClient.getInstance();
+            client.options.forwardKey.setPressed(false);
+            client.options.backKey.setPressed(false);
+        });
     }
 
-    // ------------------------------------------------------ cycle entry point
+    // ------------------------------------------------------------------ cycle
 
     private void startCycle() {
-        if (!active.get()) return;
+        if (!active.get() || antiAfkRunning.get() || inFailback) return;
         if (!cycleRunning.compareAndSet(false, true)) return;
         scheduler.execute(this::runCycle);
     }
 
-    /**
-     * Main cycle logic — always dispatched to the game's main thread so that
-     * inventory reads are thread-safe.
-     */
     private void runCycle() {
         if (!active.get()) { cycleRunning.set(false); return; }
 
         MinecraftClient client = MinecraftClient.getInstance();
         client.execute(() -> {
-            if (client.player == null || !active.get()) {
+            if (client.player == null
+                    || !active.get()
+                    || antiAfkRunning.get()
+                    || inFailback) {
                 cycleRunning.set(false);
                 return;
             }
 
-            SellHelperConfig cfg      = SellHelperConfig.get();
-            PlayerInventory   inv     = client.player.getInventory();
-            int               selSlot = inv.selectedSlot;
+            SellHelperConfig cfg = SellHelperConfig.get();
+            PlayerInventory inv = client.player.getInventory();
+            int selSlot = inv.selectedSlot;
 
-            // ── Step 1: main hand ──────────────────────────────────────────
+            // 1. В руке
             ItemStack mainHand = inv.getStack(selSlot);
             if (isTarget(mainHand, cfg) && mainHand.getCount() >= cfg.amount) {
                 handleSplit(selSlot, mainHand.getCount(), cfg);
                 return;
             }
 
-            // ── Step 2: rest of hotbar ─────────────────────────────────────
+            // 2. Остальной хотбар
             for (int i = 0; i < 9; i++) {
                 if (i == selSlot) continue;
                 ItemStack s = inv.getStack(i);
                 if (isTarget(s, cfg) && s.getCount() >= cfg.amount) {
-                    final int slot  = i;
+                    final int slot = i;
                     final int count = s.getCount();
                     switchHotbarSlot(slot, () -> handleSplit(slot, count, cfg));
                     return;
                 }
             }
 
-            // ── Step 3: main inventory (slots 9–35) ────────────────────────
+            // 3. Основной инвентарь
             for (int i = 9; i <= 35; i++) {
                 ItemStack s = inv.getStack(i);
                 if (isTarget(s, cfg) && s.getCount() >= cfg.amount) {
@@ -173,53 +212,49 @@ public class SellHelperLogic {
                             startCycle();
                         });
                     } else {
-                        doFailback(cfg);
+                        doFailback();
                     }
                     return;
                 }
             }
 
-            // ── No item found anywhere ─────────────────────────────────────
             doAllSold();
         });
     }
 
-    // --------------------------------------------------- split + sell
+    // ------------------------------------------------------------------ split + sell
 
-    /**
-     * If the hotbar slot has exactly cfg.amount items → sell immediately.
-     * If it has more → open inventory, split, close, sell.
-     */
     private void handleSplit(int hotbarSlot, int count, SellHelperConfig cfg) {
-        if (count == cfg.amount) {
-            scheduleAfter(() -> doSell(cfg), rnd(100, 200));
+        if (!active.get() || antiAfkRunning.get() || inFailback) {
+            cycleRunning.set(false);
             return;
         }
-        // count > cfg.amount
+
+        if (count == cfg.amount) {
+            scheduleAfter(() -> doSell(SellHelperConfig.get()), rnd(100, 200));
+            return;
+        }
+
         openInventory(() -> splitStack(hotbarSlot, count, cfg.amount,
-                () -> closeInventory(() -> doSell(cfg))));
+                () -> closeInventory(() -> doSell(SellHelperConfig.get()))));
     }
 
-    /**
-     * Performs the actual slot-click sequence to leave exactly {@code amount}
-     * items in the hotbar slot and move the excess to an empty inventory slot.
-     *
-     * Algorithm (all clicks in one main-thread callback):
-     *   1. Left-click hotbar slot  → cursor picks up all C items
-     *   2. Right-click empty slot (C − amount) times → drops one item per click
-     *   3. Left-click hotbar slot  → places remaining 'amount' items back
-     */
     private void splitStack(int hotbarSlot, int count, int amount, Runnable callback) {
         runOnMain(() -> {
+            if (!active.get() || antiAfkRunning.get() || inFailback) {
+                cycleRunning.set(false);
+                return;
+            }
+
             MinecraftClient client = MinecraftClient.getInstance();
-            if (client.player == null || !(client.currentScreen instanceof InventoryScreen)) {
+            if (client.player == null
+                    || !(client.currentScreen instanceof InventoryScreen)) {
                 cycleRunning.set(false);
                 return;
             }
 
             PlayerScreenHandler handler = client.player.playerScreenHandler;
 
-            // Find first empty slot in main inventory (handler indices 9–35)
             int emptySlot = -1;
             for (int i = 9; i <= 35; i++) {
                 if (handler.slots.get(i).getStack().isEmpty()) {
@@ -229,55 +264,70 @@ public class SellHelperLogic {
             }
 
             if (emptySlot == -1) {
-                // No room → failback
                 client.currentScreen.close();
-                SellHelperConfig cfg = SellHelperConfig.get();
-                scheduleAfter(() -> doFailback(cfg), rnd(150, 350));
+                scheduleAfter(this::doFailback, rnd(150, 350));
                 return;
             }
 
             int hotbarHandlerIdx = 36 + hotbarSlot;
 
-            // 1. Pick up all items from hotbar slot
             client.interactionManager.clickSlot(
                     handler.syncId, hotbarHandlerIdx, 0, SlotActionType.PICKUP, client.player);
 
-            // 2. Drop excess one-by-one into the empty slot
             for (int i = 0; i < (count - amount); i++) {
                 client.interactionManager.clickSlot(
                         handler.syncId, emptySlot, 1, SlotActionType.PICKUP, client.player);
             }
 
-            // 3. Place 'amount' items back in hotbar slot
             client.interactionManager.clickSlot(
                     handler.syncId, hotbarHandlerIdx, 0, SlotActionType.PICKUP, client.player);
-        });
 
-        scheduleAfter(callback, rnd(150, 300));
+            // callback только если разделение реально выполнено
+            scheduleAfter(callback, rnd(150, 300));
+        });
     }
 
-    // --------------------------------------------------- sell
-
     private void doSell(SellHelperConfig cfg) {
+        if (!active.get() || inFailback) return;
+
+        if (antiAfkRunning.get()) {
+            pendingAfkAction = () -> doSell(SellHelperConfig.get());
+            return;
+        }
+
+        cancelSellCooldown();
+        pendingAfkAction = () -> doSell(SellHelperConfig.get());
+
         runOnMain(() -> {
             MinecraftClient client = MinecraftClient.getInstance();
             if (client.player == null) return;
-            client.player.networkHandler.sendChatCommand("ah sell " + cfg.price);
+            client.player.networkHandler.sendChatCommand(
+                    "ah sell " + SellHelperConfig.get().price);
         });
-        // After the sell delay: if the server hasn't flagged AH-full AND
-        // anti-AFK isn't currently running → immediately sell the next item
-        scheduleAfter(() -> {
+
+        sellCooldownTimer = scheduler.schedule(() -> {
+            if (antiAfkRunning.get()) return;
+
+            sellCooldownTimer = null;
+            pendingAfkAction = null;
             cycleRunning.set(false);
-            if (active.get() && !inFailback && !antiAfkRunning.get()) {
+
+            if (active.get() && !inFailback) {
                 startCycle();
             }
-        }, rnd(800, 1200));
+        }, rnd(800, 1200), TimeUnit.MILLISECONDS);
     }
 
-    // --------------------------------------------------- inventory helpers
+    // ------------------------------------------------------------------ inventory helpers
 
     private void openInventory(Runnable callback) {
+        if (!active.get() || antiAfkRunning.get() || inFailback) {
+            cycleRunning.set(false);
+            return;
+        }
+
         runOnMain(() -> {
+            if (!active.get() || antiAfkRunning.get() || inFailback) return;
             MinecraftClient client = MinecraftClient.getInstance();
             if (client.player != null) {
                 client.setScreen(new InventoryScreen(client.player));
@@ -287,16 +337,25 @@ public class SellHelperLogic {
     }
 
     private void closeInventory(Runnable callback) {
+        closeAnyScreen();
+        scheduleAfter(callback, rnd(150, 350));
+    }
+
+    private void closeAnyScreen() {
         runOnMain(() -> {
             MinecraftClient client = MinecraftClient.getInstance();
             if (client.currentScreen != null) {
                 client.currentScreen.close();
             }
         });
-        scheduleAfter(callback, rnd(150, 350));
     }
 
     private void switchHotbarSlot(int slot, Runnable callback) {
+        if (!active.get() || antiAfkRunning.get() || inFailback) {
+            cycleRunning.set(false);
+            return;
+        }
+
         runOnMain(() -> {
             MinecraftClient client = MinecraftClient.getInstance();
             if (client.player == null) return;
@@ -306,97 +365,94 @@ public class SellHelperLogic {
         scheduleAfter(callback, rnd(100, 200));
     }
 
-    /**
-     * Opens inventory, moves item from main-inventory slot to a hotbar slot,
-     * then closes the inventory.  Uses two left-clicks: pick up from invSlot,
-     * place in hotbar slot.
-     */
     private void moveInvToHotbar(int invSlot, int hotbarSlot, Runnable callback) {
         openInventory(() -> {
             runOnMain(() -> {
-                MinecraftClient client = MinecraftClient.getInstance();
-                if (client.player == null || !(client.currentScreen instanceof InventoryScreen)) {
+                if (!active.get() || antiAfkRunning.get() || inFailback) {
                     cycleRunning.set(false);
                     return;
                 }
+
+                MinecraftClient client = MinecraftClient.getInstance();
+                if (client.player == null
+                        || !(client.currentScreen instanceof InventoryScreen)) {
+                    cycleRunning.set(false);
+                    return;
+                }
+
                 PlayerScreenHandler handler = client.player.playerScreenHandler;
-                // invSlot 9–35 maps directly to handler index 9–35
                 client.interactionManager.clickSlot(
                         handler.syncId, invSlot, 0, SlotActionType.PICKUP, client.player);
-                // hotbarSlot 0–8 maps to handler index 36–44
                 client.interactionManager.clickSlot(
                         handler.syncId, 36 + hotbarSlot, 0, SlotActionType.PICKUP, client.player);
+
+                scheduleAfter(() -> closeInventory(callback), rnd(100, 300));
             });
-            scheduleAfter(() -> closeInventory(callback), rnd(100, 300));
         });
     }
 
-    // --------------------------------------------------- failback
+    // ------------------------------------------------------------------ failback
 
-    private void doFailback(SellHelperConfig cfg) {
-        // Physical hotbar-full fallback (no free slot to move items into).
-        // Behaves the same as AH-full: stop selling, start resell timer.
+    private void doFailback() {
         if (active.get() && !inFailback) {
-            inFailback = true;
+            cancelSellCooldown();
+            pendingAfkAction = null;
             cycleRunning.set(false);
+            inFailback = true;
             startFailbackTimer();
         }
     }
 
-    /** Sends /ah resell immediately and then every 63 s. */
     private void startFailbackTimer() {
         stopReselTimer();
         doResell();
-        resellTimer = scheduler.scheduleAtFixedRate(this::doResell, 63, 63, TimeUnit.SECONDS);
+        resellTimer = scheduler.scheduleAtFixedRate(
+                this::doResell, 63, 63, TimeUnit.SECONDS);
     }
 
-    /**
-     * Resell action — two modes controlled by {@code SellHelperConfig.ahResell}:
-     *   1 = send {@code /ah resell} directly (default)
-     *   0 = open {@code /ah} GUI → click slot 46 → wait → click slot 52 → close
-     *
-     * Mode 0 uses waitForScreenThenClick() to retry every 200ms until the
-     * server-side GUI is actually open, avoiding silent misses due to latency.
-     */
     private void doResell() {
-        if (!active.get()) return;
+        if (!active.get() || !inFailback) return;
+
+        if (antiAfkRunning.get()) {
+            pendingAfkAction = this::doResell;
+            return;
+        }
+
+        pendingAfkAction = this::doResell;
         SellHelperConfig cfg = SellHelperConfig.get();
 
         if (cfg.ahResell == 1) {
             runOnMain(() -> {
                 MinecraftClient client = MinecraftClient.getInstance();
-                if (client.player != null && active.get()) {
+                if (client.player != null && active.get() && inFailback) {
                     client.player.networkHandler.sendChatCommand("ah resell");
                 }
             });
         } else {
-            // Step 1: open /ah
             runOnMain(() -> {
                 MinecraftClient client = MinecraftClient.getInstance();
-                if (client.player != null && active.get()) {
+                if (client.player != null && active.get() && inFailback) {
                     client.player.networkHandler.sendChatCommand("ah");
                 }
             });
-            // Step 2: wait for GUI to open, then click slot 46
-            waitForScreenThenClick(46, 10, () ->
-                // Step 3: wait for next screen (resell confirm), then click slot 52
-                waitForScreenThenClick(52, 10, () ->
-                    // Step 4: close
-                    scheduleAfter(() -> closeInventory(() -> {}), rnd(200, 400))
-                )
+
+            waitForScreenThenClick(RESELL_GUI_SLOT_1, 10, () ->
+                    waitForScreenThenClick(RESELL_GUI_SLOT_2, 10, () ->
+                            scheduleAfter(() -> closeInventory(() -> {}), rnd(200, 400))
+                    )
             );
         }
     }
 
-    /**
-     * Polls every 200ms (up to {@code retriesLeft} times) until a
-     * {@link HandledScreen} with enough slots is open, then clicks {@code slot}.
-     * Calls {@code callback} afterwards regardless.
-     */
     private void waitForScreenThenClick(int slot, int retriesLeft, Runnable callback) {
         scheduleAfter(() -> {
+            if (!active.get() || antiAfkRunning.get() || !inFailback) {
+                return;
+            }
+
             MinecraftClient client = MinecraftClient.getInstance();
             boolean[] clicked = {false};
+
             client.execute(() -> {
                 if (client.currentScreen instanceof HandledScreen<?> screen) {
                     ScreenHandler handler = screen.getScreenHandler();
@@ -407,8 +463,12 @@ public class SellHelperLogic {
                     }
                 }
             });
-            // Give the main thread a moment to process the click result
+
             scheduleAfter(() -> {
+                if (!active.get() || antiAfkRunning.get() || !inFailback) {
+                    return;
+                }
+
                 if (clicked[0] || retriesLeft <= 0) {
                     callback.run();
                 } else {
@@ -418,50 +478,63 @@ public class SellHelperLogic {
         }, 200);
     }
 
-    // --------------------------------------------------- all sold
+    // ------------------------------------------------------------------ all sold
 
     private void doAllSold() {
         active.set(false);
         cycleRunning.set(false);
+        inFailback = false;
+        pendingAfkAction = null;
+
+        cancelSellCooldown();
         stopReselTimer();
-        scheduler.execute(this::sendSystemNotification);
+
+        new Thread(this::sendSystemNotification, "SellHelper-Notify").start();
     }
 
     private void sendSystemNotification() {
         if (!SystemTray.isSupported()) return;
+
         try {
             SystemTray tray = SystemTray.getSystemTray();
             BufferedImage img = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
             TrayIcon icon = new TrayIcon(img, "SellHelper");
             icon.setImageAutoSize(true);
             tray.add(icon);
-            icon.displayMessage("SellHelper", "Все товары проданы! \uD83C\uDF89", TrayIcon.MessageType.INFO);
+            icon.displayMessage(
+                    "SellHelper",
+                    "Все товары проданы! \uD83C\uDF89",
+                    TrayIcon.MessageType.INFO
+            );
             Thread.sleep(8_000);
             tray.remove(icon);
         } catch (Exception ignored) {
         }
     }
 
-    // --------------------------------------------------- anti-AFK
+    // ------------------------------------------------------------------ anti-AFK
 
-    /**
-     * Анти-АФК: запоминает стартовую позицию, зажимает "вперёд",
-     * ждёт смещения ~2 блока, затем зажимает "назад" и ждёт возврата.
-     * Выполняется в отдельном потоке, чтобы не блокировать планировщик.
-     *
-     * После завершения (в finally) клавиши гарантированно отпускаются,
-     * флаг antiAfkRunning сбрасывается, и цикл продаж возобновляется.
-     */
     private void startAntiAfk() {
-        new Thread(() -> {
+        Thread t = new Thread(() -> {
             MinecraftClient client = MinecraftClient.getInstance();
+
             try {
+                if (!active.get()) return;
+
                 double[] startPos = new double[2];
                 AtomicBoolean started = new AtomicBoolean(false);
 
-                // 1. Запоминаем старт и зажимаем "вперёд"
                 CountDownLatch latch = new CountDownLatch(1);
                 client.execute(() -> {
+                    if (!active.get()) {
+                        latch.countDown();
+                        return;
+                    }
+
+                    if (client.currentScreen != null) {
+                        client.currentScreen.close();
+                    }
+
                     if (client.player != null) {
                         startPos[0] = client.player.getX();
                         startPos[1] = client.player.getZ();
@@ -472,66 +545,83 @@ public class SellHelperLogic {
                 });
                 latch.await(1, TimeUnit.SECONDS);
 
-                // Если игрок так и не появился — выходим, finally отпустит клавиши
-                if (!started.get()) return;
+                if (!started.get() || !active.get()) return;
 
-                // 2. Ждём смещения ~2 блока вперёд (или таймаут 2 с)
                 waitForDistance(client, startPos, 2.0, true, 2000);
 
-                // 3. Отпускаем "вперёд", зажимаем "назад"
+                if (!active.get()) return;
+
                 CountDownLatch releaseForward = new CountDownLatch(1);
                 client.execute(() -> {
                     client.options.forwardKey.setPressed(false);
-                    client.options.backKey.setPressed(true);
+                    if (active.get()) {
+                        client.options.backKey.setPressed(true);
+                    }
                     releaseForward.countDown();
                 });
                 releaseForward.await(1, TimeUnit.SECONDS);
 
-                // 4. Ждём возврата к старту (или таймаут 2 с)
+                if (!active.get()) return;
+
                 waitForDistance(client, startPos, 0.3, false, 2000);
 
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } finally {
-                // Отпускаем все клавиши
                 CountDownLatch latch = new CountDownLatch(1);
                 client.execute(() -> {
                     client.options.forwardKey.setPressed(false);
                     client.options.backKey.setPressed(false);
                     latch.countDown();
                 });
+
                 try {
                     latch.await(1, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                     Thread.currentThread().interrupt();
                 }
 
-                // Сбрасываем флаг анти-АФК
                 antiAfkRunning.set(false);
 
-                // Возобновляем цикл продаж, если мод всё ещё активен и не в failback.
-                // Это гарантирует, что после анти-АФК продажи продолжатся, даже если
-                // doSell-callback был пропущен из-за флага antiAfkRunning.
-                if (active.get() && !inFailback) {
-                    scheduleAfter(this::startCycle, rnd(200, 400));
+                if (antiAfkThread == Thread.currentThread()) {
+                    antiAfkThread = null;
+                }
+
+                Runnable action = pendingAfkAction;
+                pendingAfkAction = null;
+
+                if (active.get()) {
+                    // сбрасываем цикл, чтобы гарантированно перезапустить
+                    cycleRunning.set(false);
+
+                    if (action != null) {
+                        scheduleAfter(action, rnd(200, 400));
+                    } else if (inFailback) {
+                        scheduleAfter(this::doResell, rnd(200, 400));
+                    } else {
+                        scheduleAfter(this::startCycle, rnd(200, 400));
+                    }
                 }
             }
-        }, "SellHelper-AntiAFK").start();
+        }, "SellHelper-AntiAFK");
+
+        antiAfkThread = t;
+        t.start();
     }
 
-    /**
-     * Полинг позиции игрока раз в 50 мс, пока не достигнем target
-     * (atLeast=true → расстояние >= target, atLeast=false → <= target)
-     * или не истечёт timeoutMs.
-     */
     private void waitForDistance(MinecraftClient client, double[] startPos,
                                  double target, boolean atLeast, long timeoutMs)
             throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMs;
+
         while (System.currentTimeMillis() < deadline) {
+            if (!active.get()) return;
+
             Thread.sleep(50);
+
             double[] dist = {-1};
             CountDownLatch latch = new CountDownLatch(1);
+
             client.execute(() -> {
                 if (client.player != null) {
                     double dx = client.player.getX() - startPos[0];
@@ -540,15 +630,25 @@ public class SellHelperLogic {
                 }
                 latch.countDown();
             });
+
             latch.await(500, TimeUnit.MILLISECONDS);
 
-            if (dist[0] < 0) continue; // не удалось прочитать позицию — пробуем ещё раз
+            if (dist[0] < 0) continue;
+
             boolean reached = atLeast ? (dist[0] >= target) : (dist[0] <= target);
             if (reached) return;
         }
     }
 
-    // --------------------------------------------------- utilities
+    // ------------------------------------------------------------------ utilities
+
+    private void cancelSellCooldown() {
+        ScheduledFuture<?> t = sellCooldownTimer;
+        if (t != null) {
+            t.cancel(false);
+            sellCooldownTimer = null;
+        }
+    }
 
     private void stopReselTimer() {
         ScheduledFuture<?> t = resellTimer;
@@ -579,7 +679,6 @@ public class SellHelperLogic {
         scheduler.schedule(task, delayMs, TimeUnit.MILLISECONDS);
     }
 
-    /** Returns a random long in [min, max]. */
     private long rnd(long min, long max) {
         return min + ThreadLocalRandom.current().nextLong(max - min + 1);
     }
